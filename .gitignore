@@ -1,4 +1,5 @@
 config/db.php
+.vscode/
 .env
 .DS_Store
 Thumbs.db
