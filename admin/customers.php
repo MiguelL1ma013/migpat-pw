@@ -8,23 +8,47 @@ $pageTitle = 'Gerir Clientes — Backoffice';
 $message = '';
 $error = '';
 
+$allowedGenders = ['Male', 'Female'];
+
+/**
+ * Calcula o próximo ID sequencial no formato CUST0001 com base no maior código CUST existente.
+ */
+function getNextCustomerId(PDO $pdo): string
+{
+    // Extrai a parte numérica após 'CUST' para obter o maior número atual na BD
+    $maxNum = (int) $pdo->query(
+        "SELECT COALESCE(MAX(CAST(SUBSTRING(id_costumer, 5) AS UNSIGNED)), 0)
+         FROM Customers
+         WHERE id_costumer REGEXP '^CUST[0-9]+$'"
+    )->fetchColumn();
+
+    $nextNum = $maxNum + 1;
+    // Mantém 4 dígitos (ex.: CUST0001); se passar de 9999 acompanha o número
+    $numPart = $nextNum <= 9999
+        ? str_pad((string) $nextNum, 4, '0', STR_PAD_LEFT)
+        : (string) $nextNum;
+
+    return 'CUST' . $numPart;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     // Identifica qual operação do formulário (criar, editar ou eliminar) foi submetida
     $action = $_POST['action'] ?? '';
 
     if ($action === 'create') {
-        $idCostumer = trim($_POST['id_costumer'] ?? '');
+        $customerName = trim($_POST['customer_name'] ?? '');
         $ageRaw = trim($_POST['costumer_age'] ?? '');
         $age = ($ageRaw !== '') ? (int) $ageRaw : null;
-        $gender = trim($_POST['costumer_gender'] ?? '');
-        $segment = trim($_POST['costumer_segment'] ?? '');
+        $genderRaw = trim($_POST['costumer_gender'] ?? '');
+        $gender = in_array($genderRaw, $allowedGenders, true) ? $genderRaw : null;
         // Converte a checkbox para inteiro compatível com BOOLEAN no MySQL
         $loyalty = isset($_POST['loyalty_member']) ? 1 : 0;
 
-        if ($idCostumer === '') {
-            $error = 'Indica o ID do cliente.';
+        if ($customerName === '') {
+            $error = 'Indica o nome do cliente.';
         } else {
             try {
+                $idCostumer = getNextCustomerId($pdo);
                 $stmt = $pdo->prepare(
                     "INSERT INTO Customers (id_costumer, costumer_age, costumer_gender, costumer_segment, loyalty_member)
                      VALUES (:id_costumer, :costumer_age, :costumer_gender, :costumer_segment, :loyalty_member)"
@@ -32,26 +56,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $stmt->execute([
                     'id_costumer' => $idCostumer,
                     'costumer_age' => $age,
-                    'costumer_gender' => $gender !== '' ? $gender : null,
-                    'costumer_segment' => $segment !== '' ? $segment : null,
+                    'costumer_gender' => $gender,
+                    'costumer_segment' => $customerName,
                     'loyalty_member' => $loyalty,
                 ]);
-                $message = 'Cliente criado com sucesso.';
+                $message = 'Cliente ' . $idCostumer . ' criado com sucesso.';
             } catch (PDOException $e) {
-                // Captura chave primária duplicada (id_costumer já existe)
-                $error = 'Não foi possível criar o cliente (verifica se o ID já existe).';
+                $error = 'Não foi possível criar o cliente.';
             }
         }
     } elseif ($action === 'update') {
         $idCostumer = trim($_POST['id_costumer'] ?? '');
+        $customerName = trim($_POST['customer_name'] ?? '');
         $ageRaw = trim($_POST['costumer_age'] ?? '');
         $age = ($ageRaw !== '') ? (int) $ageRaw : null;
-        $gender = trim($_POST['costumer_gender'] ?? '');
-        $segment = trim($_POST['costumer_segment'] ?? '');
+        $genderRaw = trim($_POST['costumer_gender'] ?? '');
+        $gender = in_array($genderRaw, $allowedGenders, true) ? $genderRaw : null;
         $loyalty = isset($_POST['loyalty_member']) ? 1 : 0;
 
-        if ($idCostumer === '') {
-            $error = 'Cliente inválido para atualizar.';
+        if ($idCostumer === '' || $customerName === '') {
+            $error = 'Dados inválidos para atualizar o cliente.';
         } else {
             try {
                 $stmt = $pdo->prepare(
@@ -64,12 +88,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 );
                 $stmt->execute([
                     'costumer_age' => $age,
-                    'costumer_gender' => $gender !== '' ? $gender : null,
-                    'costumer_segment' => $segment !== '' ? $segment : null,
+                    'costumer_gender' => $gender,
+                    'costumer_segment' => $customerName,
                     'loyalty_member' => $loyalty,
                     'id_costumer' => $idCostumer,
                 ]);
-                $message = 'Cliente atualizado com sucesso.';
+                $message = 'Cliente ' . $idCostumer . ' atualizado com sucesso.';
             } catch (PDOException $e) {
                 $error = 'Não foi possível atualizar o cliente.';
             }
@@ -80,12 +104,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $error = 'Cliente inválido para eliminar.';
         } else {
             try {
-                $stmt = $pdo->prepare("DELETE FROM Customers WHERE id_costumer = :id_costumer");
-                $stmt->execute(['id_costumer' => $idCostumer]);
-                $message = 'Cliente eliminado com sucesso.';
+                // Apaga primeiro os itens das encomendas, depois as encomendas e por fim o cliente
+                $pdo->beginTransaction();
+
+                $stmtOrderIds = $pdo->prepare("SELECT id_order FROM Orders WHERE id_costumer = :id_costumer");
+                $stmtOrderIds->execute(['id_costumer' => $idCostumer]);
+                $orderIds = $stmtOrderIds->fetchAll(PDO::FETCH_COLUMN);
+
+                if (!empty($orderIds)) {
+                    $placeholders = implode(',', array_fill(0, count($orderIds), '?'));
+                    $stmtDelItems = $pdo->prepare("DELETE FROM Order_Products WHERE id_order IN ($placeholders)");
+                    $stmtDelItems->execute($orderIds);
+                }
+
+                $stmtDelOrders = $pdo->prepare("DELETE FROM Orders WHERE id_costumer = :id_costumer");
+                $stmtDelOrders->execute(['id_costumer' => $idCostumer]);
+
+                $stmtDelCustomer = $pdo->prepare("DELETE FROM Customers WHERE id_costumer = :id_costumer");
+                $stmtDelCustomer->execute(['id_costumer' => $idCostumer]);
+
+                $pdo->commit();
+                $message = 'Cliente e respetivas encomendas eliminados com sucesso.';
             } catch (PDOException $e) {
-                // Bloqueia remoção se o cliente tiver encomendas associadas (ON DELETE RESTRICT)
-                $error = 'Não foi possível eliminar o cliente (pode ter encomendas associadas).';
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                $error = 'Não foi possível eliminar o cliente e as suas encomendas.';
             }
         }
     }
@@ -106,10 +150,11 @@ if (isset($_GET['edit'])) {
     }
 }
 
+// Ordena do maior ID numérico após 'CUST' para o menor (e usa id_costumer como desempate)
 $customers = $pdo->query(
     "SELECT id_costumer, costumer_age, costumer_gender, costumer_segment, loyalty_member
      FROM Customers
-     ORDER BY id_costumer ASC"
+     ORDER BY CAST(SUBSTRING(id_costumer, 5) AS UNSIGNED) DESC, id_costumer DESC"
 )->fetchAll();
 
 require_once __DIR__ . '/../includes/header.php';
@@ -126,20 +171,23 @@ require_once __DIR__ . '/../includes/header.php';
     <p><strong><?= htmlspecialchars($error) ?></strong></p>
 <?php endif; ?>
 
-<h2><?= $editCustomer ? 'Editar Cliente' : 'Novo Cliente' ?></h2>
+<h2><?= $editCustomer ? 'Editar Cliente (' . htmlspecialchars($editCustomer['id_order'] ?? $editCustomer['id_costumer']) . ')' : 'Novo Cliente' ?></h2>
 <form method="post" action="/admin/customers.php">
-    <!-- Alterna o mesmo formulário entre inserir e atualizar -->
+    <!-- Alterna o mesmo formulário entre criar e editar; o ID CUST0001 é gerado automaticamente -->
     <input type="hidden" name="action" value="<?= $editCustomer ? 'update' : 'create' ?>">
+    <?php if ($editCustomer): ?>
+        <input type="hidden" name="id_costumer" value="<?= htmlspecialchars($editCustomer['id_costumer']) ?>">
+    <?php endif; ?>
 
     <div>
-        <label for="id_costumer">ID do Cliente</label><br>
+        <label for="customer_name">Nome do Cliente</label><br>
         <input
             type="text"
-            id="id_costumer"
-            name="id_costumer"
-            maxlength="10"
-            value="<?= htmlspecialchars($editCustomer['id_costumer'] ?? '') ?>"
-            <?= $editCustomer ? 'readonly' : 'required' ?>
+            id="customer_name"
+            name="customer_name"
+            maxlength="30"
+            value="<?= htmlspecialchars($editCustomer['costumer_segment'] ?? '') ?>"
+            required
         >
     </div>
     <br>
@@ -159,25 +207,12 @@ require_once __DIR__ . '/../includes/header.php';
 
     <div>
         <label for="costumer_gender">Género</label><br>
-        <input
-            type="text"
-            id="costumer_gender"
-            name="costumer_gender"
-            maxlength="10"
-            value="<?= htmlspecialchars($editCustomer['costumer_gender'] ?? '') ?>"
-        >
-    </div>
-    <br>
-
-    <div>
-        <label for="costumer_segment">Segmento</label><br>
-        <input
-            type="text"
-            id="costumer_segment"
-            name="costumer_segment"
-            maxlength="30"
-            value="<?= htmlspecialchars($editCustomer['costumer_segment'] ?? '') ?>"
-        >
+        <?php $selectedGender = $editCustomer['costumer_gender'] ?? ''; ?>
+        <select id="costumer_gender" name="costumer_gender">
+            <option value="">-- Seleciona --</option>
+            <option value="Male" <?= strcasecmp($selectedGender, 'Male') === 0 ? 'selected' : '' ?>>Male</option>
+            <option value="Female" <?= strcasecmp($selectedGender, 'Female') === 0 ? 'selected' : '' ?>>Female</option>
+        </select>
     </div>
     <br>
 
@@ -210,9 +245,9 @@ require_once __DIR__ . '/../includes/header.php';
         <thead>
             <tr>
                 <th>ID</th>
+                <th>Nome do Cliente</th>
                 <th>Idade</th>
                 <th>Género</th>
-                <th>Segmento</th>
                 <th>Fidelização</th>
                 <th>Ações</th>
             </tr>
@@ -221,9 +256,9 @@ require_once __DIR__ . '/../includes/header.php';
             <?php foreach ($customers as $cust): ?>
                 <tr>
                     <td><?= htmlspecialchars($cust['id_costumer']) ?></td>
+                    <td><?= htmlspecialchars($cust['costumer_segment'] ?? '-') ?></td>
                     <td><?= htmlspecialchars((string) ($cust['costumer_age'] ?? '-')) ?></td>
                     <td><?= htmlspecialchars($cust['costumer_gender'] ?? '-') ?></td>
-                    <td><?= htmlspecialchars($cust['costumer_segment'] ?? '-') ?></td>
                     <td><?= !empty($cust['loyalty_member']) ? 'Sim' : 'Não' ?></td>
                     <td>
                         <a href="/admin/customers.php?edit=<?= urlencode($cust['id_costumer']) ?>">Editar</a>
@@ -231,7 +266,7 @@ require_once __DIR__ . '/../includes/header.php';
                             method="post"
                             action="/admin/customers.php"
                             style="display:inline;"
-                            onsubmit="return confirm('Eliminar este cliente?');"
+                            onsubmit="return confirm('Atenção: se apagares este cliente, apagas também todas as encomendas associadas a ele. Continuar?');"
                         >
                             <input type="hidden" name="action" value="delete">
                             <input type="hidden" name="id_costumer" value="<?= htmlspecialchars($cust['id_costumer']) ?>">
